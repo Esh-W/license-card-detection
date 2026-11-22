@@ -1,66 +1,44 @@
-"""Image preprocessing stages used before licence-card OCR."""
-
-from __future__ import annotations
-
+"""Preprocessing for OCR. Each step is separate so you can ablate it."""
+import cv2
 import numpy as np
 
 
 def to_gray(img: np.ndarray) -> np.ndarray:
-    """Convert an image to grayscale.
-
-    Args:
-        img: Input colour or grayscale image.
-
-    Returns:
-        A single-channel grayscale image.
-    """
-    raise NotImplementedError
+    return cv2.cvtColor(img, cv2.COLOR_BGR2GRAY) if img.ndim == 3 else img
 
 
-def denoise(img: np.ndarray) -> np.ndarray:
-    """Reduce image noise while preserving text edges.
-
-    Args:
-        img: Input image.
-
-    Returns:
-        A denoised image.
-    """
-    raise NotImplementedError
+def denoise(gray: np.ndarray) -> np.ndarray:
+    # Bilateral filter removes grain but keeps character edges sharp
+    return cv2.bilateralFilter(gray, d=7, sigmaColor=50, sigmaSpace=50)
 
 
-def enhance_contrast(img: np.ndarray) -> np.ndarray:
-    """Enhance local contrast using a planned CLAHE stage.
-
-    Args:
-        img: Input grayscale image.
-
-    Returns:
-        A contrast-enhanced image.
-    """
-    raise NotImplementedError
+def enhance_contrast(gray: np.ndarray) -> np.ndarray:
+    # CLAHE equalizes locally, so shadows and glare gradients are handled
+    return cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(gray)
 
 
-def binarize(img: np.ndarray) -> np.ndarray:
-    """Create a binary representation suitable for OCR.
-
-    Args:
-        img: Input grayscale or enhanced image.
-
-    Returns:
-        A binary image.
-    """
-    raise NotImplementedError
+def sharpen(gray: np.ndarray) -> np.ndarray:
+    blur = cv2.GaussianBlur(gray, (0, 0), 2)
+    return cv2.addWeighted(gray, 1.5, blur, -0.5, 0)
 
 
-def preprocess_for_ocr(img: np.ndarray) -> np.ndarray:
-    """Run the complete planned preprocessing sequence for OCR.
+def binarize(gray: np.ndarray) -> np.ndarray:
+    # Adaptive threshold copes with uneven lighting
+    return cv2.adaptiveThreshold(gray, 255, cv2.ADAPTIVE_THRESH_GAUSSIAN_C,
+                                 cv2.THRESH_BINARY, 31, 15)
 
-    Args:
-        img: Rectified card image.
 
-    Returns:
-        The preprocessed image ready for OCR.
-    """
-    raise NotImplementedError
-
+def preprocess_for_ocr(img: np.ndarray, steps=("gray", "denoise", "clahe")) -> np.ndarray:
+    """Apply the chosen steps in order. Toggle `steps` to run ablations."""
+    out = img
+    if "gray" in steps:
+        out = to_gray(out)
+    if "denoise" in steps:
+        out = denoise(out)
+    if "clahe" in steps:
+        out = enhance_contrast(out)
+    if "sharpen" in steps:
+        out = sharpen(out)
+    if "binarize" in steps:
+        out = binarize(out)
+    return out
