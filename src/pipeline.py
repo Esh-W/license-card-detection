@@ -25,7 +25,7 @@ def process_image(path: str, steps=("gray", "denoise", "clahe")) -> dict:
     rectified = rectify(img, corners)             # Output B
     prepped = preprocess_for_ocr(rectified, steps)
     oriented, results = auto_rotate(prepped)
-    ocr_out = extract_fields(results)             # Output C
+    ocr_out = extract_fields(results, oriented)  # Output C
 
     return {"success": True, "corners": corners.tolist(),
             "detected": detected, "rectified": rectified,

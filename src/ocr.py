@@ -1,6 +1,7 @@
 """OCR wrapper, auto-rotation and field extraction."""
 import logging
 import re
+from datetime import date
 import cv2
 import numpy as np
 import easyocr
@@ -37,104 +38,138 @@ def auto_rotate(img: np.ndarray):
     return best_img, best_res
 
 
-# --- Field extraction -------------------------------------------------------
-FIELD_KEYS = ["licence_number", "name", "date_of_birth", "expiry_date"]
+# --- Field extraction (Sri Lankan licence: numbered field codes) --------------
+import logging
+log = logging.getLogger(__name__)
 
-# Adjust date format after you see a real card (DD/MM/YYYY? DD.MM.YYYY? YYYY-MM-DD?)
-DATE_RE = r"\d{2}\s*[./\-]\s*\d{2}\s*[./\-]\s*\d{4}|\d{4}\s*[./\-]\s*\d{2}\s*[./\-]\s*\d{2}"
-
-# Label keywords as they are likely to be printed (lowercase, partial matches ok)
-LABELS = {
-    "licence_number": ["licence number", "license number", "licence no",
-                       "license no", "lic no", "lic. no"],
-    "name":           ["name"],
-    "date_of_birth":  ["date of birth", "birth", "dob"],
-    "expiry_date":    ["expiry date", "expiry", "expires", "date of expiry"],
+# Code printed on the card -> field.
+CODE_MAP = {
+    "licence_number": ["5"],
+    "name":           ["1,2"],
+    "date_of_birth":  ["3"],
+    "expiry_date":    ["4b"],
 }
 
+DATE_RE = r"(\d{2})\s*[\s./\-]\s*(\d{2})\s*[\s./\-]\s*(\d{4})"
+LICENCE_RE = r"^[A-Z]\d{6,8}$"      # e.g. B2534328
+LOOKAHEAD = 4                        # how many tokens after the code to inspect
 
-def _center(bbox):
-    return np.array(bbox).mean(axis=0)
+
+def _norm_code(text: str) -> str:
+    """'1, 2' / '1.2' / ' 4A ' -> canonical code string."""
+    t = text.strip().lower().replace(" ", "").replace(".", ",")
+    return t
 
 
-def _clean_date(text: str):
+def _find_code(tokens, codes):
+    """Index of the first token that is exactly one of the codes."""
+    for i, t in enumerate(tokens):
+        if _norm_code(t) in codes:
+            return i
+    return None
+
+
+def _date_in(text: str):
     m = re.search(DATE_RE, text)
-    return re.sub(r"\s+", "", m.group(0)) if m else None
+    if m:
+        day, month, year = m.groups()
+    else:
+        digits = text.strip()
+        if not re.fullmatch(r"\d{8}", digits):
+            return None
+        day, month, year = digits[:2], digits[2:4], digits[4:]
+
+    try:
+        date(int(year), int(month), int(day))
+    except ValueError:
+        return None
+    return f"{day}/{month}/{year}"
 
 
-def _clean_licence(text: str) -> str:
-    # Licence numbers are usually uppercase letters + digits, no spaces
-    return re.sub(r"[^A-Z0-9\-]", "", text.upper().replace(" ", ""))
-
-
-def _clean_name(text: str) -> str:
-    return re.sub(r"[^A-Za-z .'\-]", "", text).strip().upper()
-
-
-def _value_near_label(label_item, items):
-    """Text on the same line to the right, else the nearest line below."""
-    lb = label_item[0]
-    lc = _center(lb)
-    lh = max(np.ptp(np.array(lb)[:, 1]), 1)
-    right = [it for it in items if it is not label_item
-             and abs(_center(it[0])[1] - lc[1]) < lh
-             and _center(it[0])[0] > lc[0]]
-    if right:
-        right.sort(key=lambda it: _center(it[0])[0])
-        return " ".join(i[1] for i in right), float(np.mean([i[2] for i in right]))
-    below = [it for it in items if _center(it[0])[1] > lc[1] + lh * 0.5
-             and abs(_center(it[0])[0] - lc[0]) < 250]
-    if below:
-        below.sort(key=lambda it: _center(it[0])[1])
-        return below[0][1], float(below[0][2])
+def _after(tokens, confs, idx, accept):
+    """First of the next LOOKAHEAD tokens that `accept` turns into a value."""
+    codes = {code for field_codes in CODE_MAP.values() for code in field_codes}
+    for j in range(idx + 1, min(idx + 1 + LOOKAHEAD, len(tokens))):
+        if _norm_code(tokens[j]) in codes:
+            break
+        val = accept(tokens[j])
+        if val:
+            return val, confs[j]
     return None, 0.0
 
 
-def _find_value(key, results):
-    """Look for the label, then the value beside/below it."""
-    for item in results:
-        low = item[1].lower()
-        if any(kw in low for kw in LABELS[key]):
-            # value may be inside the same box: "Name: JOHN DOE"
-            parts = re.split(r"[:\-]", item[1], maxsplit=1)
-            if len(parts) == 2 and len(parts[1].strip()) > 2:
-                return parts[1].strip(), float(item[2])
-            v, c = _value_near_label(item, results)
-            if v:
-                return v, c
-    return None, 0.0
+def _licence(text: str):
+    t = re.sub(r"[^A-Za-z0-9]", "", text).upper()
+    return t if re.match(LICENCE_RE, t) else None
 
 
-def extract_fields(results) -> dict:
-    """Extract the four card fields with per-field confidence."""
+def _name_after(tokens, confs, idx):
+    """Name spans up to 2 lines (surname line, given-names line); stop at digits."""
+    parts, cs = [], []
+    for j in range(idx + 1, min(idx + 1 + 3, len(tokens))):
+        t = tokens[j].strip()
+        if re.search(r"\d", t) or len(t) < 3:
+            break
+        parts.append(t.upper())
+        cs.append(confs[j])
+        if len(parts) == 2:
+            break
+    return (" ".join(parts), float(np.mean(cs))) if parts else (None, 0.0)
+
+
+def _date_from_region(bbox, image: np.ndarray):
+    points = np.asarray(bbox, dtype=np.float32)
+    height, width = image.shape[:2]
+    x0 = max(0, int(points[:, 0].min() - 0.02 * width))
+    x1 = min(width, int(points[:, 0].max() + 0.36 * width))
+    y0 = max(0, int(points[:, 1].min() - 0.04 * height))
+    y1 = min(height, int(points[:, 1].max() + 0.08 * height))
+    crop = image[y0:y1, x0:x1]
+    if crop.size == 0:
+        return None, 0.0
+
+    if crop.ndim == 3:
+        crop = cv2.cvtColor(crop, cv2.COLOR_BGR2GRAY)
+    crop = cv2.resize(crop, None, fx=3, fy=3, interpolation=cv2.INTER_CUBIC)
+    crop = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8)).apply(crop)
+
+    candidates = [
+        (_date_in(text), float(confidence))
+        for _, text, confidence in run_ocr(crop)
+    ]
+    candidates = [(value, confidence) for value, confidence in candidates if value]
+    return max(candidates, key=lambda item: item[1]) if candidates else (None, 0.0)
+
+
+def extract_fields(results, image: np.ndarray | None = None) -> dict:
+    """Extract the 4 fields using the numbered codes printed on the card."""
+    tokens = [r[1] for r in results]
+    confs = [float(r[2]) for r in results]
     fields, conf = {}, {}
 
-    for key in FIELD_KEYS:
-        v, c = _find_value(key, results)
-        if v is None:
+    for key, codes in CODE_MAP.items():
+        idx = _find_code(tokens, codes)
+        if idx is None:
+            log.warning("code %s not found for %s", codes, key)
             continue
-        if key in ("date_of_birth", "expiry_date"):
-            v = _clean_date(v)
-        elif key == "licence_number":
-            v = _clean_licence(v)
+        if key == "licence_number":
+            v, c = _after(tokens, confs, idx, _licence)
         elif key == "name":
-            v = _clean_name(v)
+            v, c = _name_after(tokens, confs, idx)
+        else:
+            v, c = _after(tokens, confs, idx, _date_in)
+            if not v and image is not None:
+                v, c = _date_from_region(results[idx][0], image)
         if v:
             fields[key], conf[key] = v, c
+        else:
+            log.warning("no value found after code for %s", key)
 
-    # Fallback for dates: if labels failed, take dates in reading order.
-    # The earlier date is the date of birth, the later one the expiry date.
-    if "date_of_birth" not in fields or "expiry_date" not in fields:
-        all_dates = []
-        for r in sorted(results, key=lambda r: (_center(r[0])[1], _center(r[0])[0])):
-            d = _clean_date(r[1])
-            if d:
-                all_dates.append((d, float(r[2])))
-        if len(all_dates) >= 2:
-            fields.setdefault("date_of_birth", all_dates[0][0])
-            conf.setdefault("date_of_birth", all_dates[0][1])
-            fields.setdefault("expiry_date", all_dates[-1][0])
-            conf.setdefault("expiry_date", all_dates[-1][1])
+    # Sanity checks: warn rather than silently return nonsense
+    dob, exp = fields.get("date_of_birth"), fields.get("expiry_date")
+    if dob and int(dob[-4:]) > 2010:
+        log.warning("DOB year %s looks wrong: is code 3 mapped to date of birth?", dob[-4:])
+    if dob and exp and int(exp[-4:]) <= int(dob[-4:]):
+        log.warning("expiry %s is not after DOB %s", exp, dob)
 
-    return {"fields": fields, "confidence": conf,
-            "raw_text": [r[1] for r in results]}
+    return {"fields": fields, "confidence": conf, "raw_text": tokens}

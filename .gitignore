@@ -19,6 +19,7 @@ Thumbs.db
 data/*
 !data/**/
 !data/**/.gitkeep
+data/annotations/*.json
 outputs/*
 !outputs/.gitkeep
 
